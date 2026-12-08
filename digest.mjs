@@ -198,11 +198,13 @@ export async function generateAiDigest(CONFIG, articles) {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
+      'Accept': 'text/event-stream',
       'Authorization': `Bearer ${CONFIG.llmApiKey}`,
     },
     body: JSON.stringify({
       model: CONFIG.llmModel,
       temperature: 0.3,
+      stream: true,
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: `以下是过去 ${CONFIG.lookbackHours} 小时内的 ${articles.length} 篇文章列表，请开始分析：\n\n${formattedList}` },
@@ -214,18 +216,45 @@ export async function generateAiDigest(CONFIG, articles) {
   if (!response.ok) {
     throw new Error(`LLM API 调用失败 (HTTP ${response.status})`);
   }
+  const contentType = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+  if (!response.body || contentType !== 'text/event-stream') {
+    throw new Error('LLM API 未返回 SSE 流式响应，请检查接口是否支持流式调用');
+  }
 
-  const result = await response.json();
-  const choice = result.choices?.[0];
-  const content = choice?.message?.content;
-  if (choice?.message?.refusal) throw new Error('LLM 拒绝生成摘要，未发送邮件或标记已读');
-  if (['length', 'content_filter'].includes(choice?.finish_reason)) {
+  let buffer = '';
+  let content = '';
+  let finishReason;
+  events: for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+    // SSE 以空行分隔事件。保留未结束的事件，等待下一块数据。
+    const frames = (buffer + chunk).split(/(?:\r\n|\n|\r(?!\n))(?:\r\n|\n|\r)/);
+    buffer = frames.pop();
+    for (const frame of frames) {
+      const data = frame.split(/\r\n?|\n/)
+        .filter(line => line.startsWith('data:'))
+        .map(line => line.slice(5).replace(/^ /, ''))
+        .join('\n');
+      if (!data) continue;
+      if (data === '[DONE]') break events;
+
+      const result = JSON.parse(data);
+      if (result.error) throw new Error('LLM API 流式响应出错');
+      const choice = result.choices?.[0];
+      const delta = choice?.delta;
+      if (delta?.refusal) throw new Error('LLM 拒绝生成摘要，未发送邮件或标记已读');
+      if (delta?.content != null) {
+        if (typeof delta.content !== 'string') throw new Error('LLM 返回的摘要为空或格式无效');
+        content += delta.content;
+      }
+      finishReason ??= choice?.finish_reason;
+    }
+  }
+
+  if (['length', 'content_filter'].includes(finishReason)) {
     throw new Error('LLM 摘要被截断或过滤，请减少 MAX_ARTICLES 或检查模型配置');
   }
-  if (choice?.finish_reason != null && choice.finish_reason !== 'stop') {
+  if (finishReason !== 'stop') {
     throw new Error('LLM 未正常完成摘要，未发送邮件或标记已读');
   }
-  if (typeof content !== 'string' || !content.trim()) throw new Error('LLM 返回的摘要为空或格式无效');
   // 部分兼容模型会给整篇 Markdown 加代码围栏，只移除最外层包装。
   const digest = content.trim().replace(/^```(?:markdown|md)?[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?```$/i, '$1').trim();
   if (!digest) throw new Error('LLM 返回的摘要为空或格式无效');

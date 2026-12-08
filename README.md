@@ -1,6 +1,6 @@
 # FreshRSS AI 邮件简报
 
-读取 FreshRSS 最近的未读文章，通过 OpenAI 兼容接口生成中文精选摘要，将 Markdown 在内存中转换为 HTML 邮件正文，再用 SMTP 发送。邮件包含原文链接，并附带纯文本备用正文。支持本地运行和 GitHub Actions 每日定时运行。
+读取 FreshRSS 最近的未读文章，通过 OpenAI 兼容接口流式接收中文精选摘要。生成完成后，将 Markdown 在内存中转换为 HTML 邮件正文，再用 SMTP 发送。邮件包含原文链接，并附带纯文本备用正文。支持本地运行和 GitHub Actions 每日定时运行。
 
 ## 使用前准备
 
