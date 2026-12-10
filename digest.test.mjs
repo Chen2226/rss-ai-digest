@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 import { generateAiDigest } from './digest.mjs';
 
 const config = {
@@ -71,3 +72,57 @@ test('模型完成但没有正文时报错', async t => {
 
   await assert.rejects(generateAiDigest(config, []), /摘要为空/);
 });
+
+for (const status of [502, 503, 504]) {
+  test(`HTTP ${status} 后等待并重试流式请求`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const fetch = mockStream(t, [
+      'data: {"choices":[{"delta":{"content":"恢复成功"},"finish_reason":"stop"}]}',
+      'data: [DONE]',
+    ]);
+    let cancelled = false;
+    fetch.mock.mockImplementationOnce(async () => new Response(new ReadableStream({
+      cancel() { cancelled = true; },
+    }), { status }));
+
+    const pending = generateAiDigest(config, []);
+    pending.catch(() => {});
+    await setImmediate();
+    assert.equal(fetch.mock.callCount(), 1);
+    assert.equal(cancelled, true);
+    t.mock.timers.tick(2000);
+
+    assert.equal(await pending, '恢复成功');
+    assert.equal(fetch.mock.callCount(), 2);
+    const requests = fetch.mock.calls.map(call => call.arguments[1]);
+    assert.equal(requests[0].body, requests[1].body);
+    assert.notEqual(requests[0].signal, requests[1].signal);
+  });
+}
+
+test('连续 HTTP 504 最多请求三次并按 2 秒和 4 秒退避', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 504 }));
+  const rejected = assert.rejects(generateAiDigest(config, []), /HTTP 504/);
+  await setImmediate();
+  assert.equal(fetch.mock.callCount(), 1);
+  t.mock.timers.tick(2000);
+  await setImmediate();
+  assert.equal(fetch.mock.callCount(), 2);
+  t.mock.timers.tick(3999);
+  await setImmediate();
+  assert.equal(fetch.mock.callCount(), 2);
+  t.mock.timers.tick(1);
+
+  await rejected;
+  assert.equal(fetch.mock.callCount(), 3);
+});
+
+for (const status of [400, 401, 403]) {
+  test(`HTTP ${status} 立即报错`, async t => {
+    const fetch = t.mock.method(globalThis, 'fetch', async () => new Response('', { status }));
+
+    await assert.rejects(generateAiDigest(config, []), new RegExp(`HTTP ${status}`));
+    assert.equal(fetch.mock.callCount(), 1);
+  });
+}
