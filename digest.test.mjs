@@ -27,27 +27,45 @@ function mockStream(t, events, lineBreak = '\n') {
   }));
 }
 
-test('请求流式响应，并拼接分块的 Markdown 摘要', async t => {
+function completedEvent(text) {
+  return `event: response.completed\ndata: ${JSON.stringify({
+    type: 'response.completed',
+    response: {
+      id: 'resp_test',
+      status: 'completed',
+      output: [
+        { type: 'reasoning', summary: [] },
+        { type: 'message', status: 'completed', content: [{ type: 'output_text', text }] },
+      ],
+    },
+  })}`;
+}
+
+test('请求 Responses 流式响应，并正确读取分块的 Markdown 摘要', async t => {
   const fetch = mockStream(t, [
     ': keep-alive',
-    'data: {"choices":[{"delta":{"role":"assistant"}}]}',
-    'data: {"choices":[\r\ndata: {"delta":{"content":"```markdown\\n### 🤖 今日"}}]}',
-    'data: {"choices":[{"delta":{"content":"简报\\n```"}}]}',
-    'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
-    'data: {"choices":[]}',
-    'data: [DONE]',
+    'event: response.created\r\ndata: {"type":"response.created",\r\ndata: "response":{"status":"in_progress"}}',
+    'data: {"type":"response.output_text.delta","delta":"```markdown\\n### 🤖 今日"}',
+    'data: {"type":"response.output_text.delta","delta":"简报\\n```"}',
+    completedEvent('```markdown\n### 🤖 今日简报\n```'),
   ], '\r\n');
 
   assert.equal(await generateAiDigest(config, []), '### 🤖 今日简报');
-  const [, request] = fetch.mock.calls[0].arguments;
-  assert.equal(JSON.parse(request.body).stream, true);
+  const [url, request] = fetch.mock.calls[0].arguments;
+  assert.equal(url, `${config.llmBaseUrl}/responses`);
+  const body = JSON.parse(request.body);
+  assert.equal(body.stream, true);
+  assert.equal(body.store, false);
+  assert.equal(body.max_output_tokens, 16384);
+  assert.match(body.instructions, /资深的技术主编/);
+  assert.match(body.input, /0 篇文章列表/);
+  assert.equal(body.messages, undefined);
+  assert.equal(body.temperature, undefined);
   assert.equal(request.headers.Accept, 'text/event-stream');
 });
 
-test('收到 stop 后可以处理正常关闭但省略 [DONE] 的接口', async t => {
-  mockStream(t, [
-    'data: {"choices":[{"delta":{"content":"简报"},"finish_reason":"stop"}]}',
-  ], '\r');
+test('从 completed 提取正文，支持 CR 分隔的 SSE', async t => {
+  mockStream(t, [completedEvent('简报')], '\r');
 
   assert.equal(await generateAiDigest(config, []), '简报');
 });
@@ -55,31 +73,54 @@ test('收到 stop 后可以处理正常关闭但省略 [DONE] 的接口', async 
 for (const [name, finalEvents, error] of [
   ['提前关闭', [], /未正常完成/],
   ['仅返回 [DONE]', ['data: [DONE]'], /未正常完成/],
-  ['截断', ['data: {"choices":[{"finish_reason":"length"}]}'], /截断或过滤/],
-  ['过滤', ['data: {"choices":[{"finish_reason":"content_filter"}]}'], /截断或过滤/],
-  ['拒绝', ['data: {"choices":[{"delta":{"refusal":"拒绝"}}]}'], /拒绝生成摘要/],
-  ['接口在流中报错', ['data: {"error":{"message":"服务异常"}}'], /流式响应出错/],
+  ['截断', ['data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}'], /max_output_tokens/],
+  ['过滤', ['data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}}'], /content_filter/],
+  ['模型失败', ['data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error"}}}'], /server_error/],
+  ['拒绝', ['data: {"type":"response.refusal.delta","delta":"拒绝"}'], /拒绝生成摘要/],
+  ['接口在流中报错', ['data: {"type":"error","code":"server_error"}'], /流式响应出错/],
+  ['completed 状态无效', ['data: {"type":"response.completed","response":{"status":"in_progress"}}'], /未正常完成/],
+  ['completed 缺少 output', ['data: {"type":"response.completed","response":{"status":"completed"}}'], /格式无效/],
+  ['最终结果拒绝', ['data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","status":"completed","content":[{"type":"refusal","refusal":"拒绝"}]}]}}'], /拒绝生成摘要/],
+  ['消息未完成', ['data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","status":"incomplete","content":[]}]}}'], /未正常完成/],
 ]) {
   test(`${name}时拒绝部分摘要`, async t => {
-    mockStream(t, ['data: {"choices":[{"delta":{"content":"不完整"}}]}', ...finalEvents]);
+    mockStream(t, ['data: {"type":"response.output_text.delta","delta":"不完整"}', ...finalEvents]);
 
     await assert.rejects(generateAiDigest(config, []), error);
   });
 }
 
 test('模型完成但没有正文时报错', async t => {
-  mockStream(t, ['data: {"choices":[{"delta":{},"finish_reason":"stop"}]}', 'data: [DONE]']);
+  mockStream(t, [completedEvent('')]);
 
   await assert.rejects(generateAiDigest(config, []), /摘要为空/);
+});
+
+test('额度耗尽时报告响应 ID、额度和推理用量', async t => {
+  mockStream(t, [`data: ${JSON.stringify({
+    type: 'response.incomplete',
+    response: {
+      id: 'resp_limit',
+      status: 'incomplete',
+      incomplete_details: { reason: 'max_output_tokens' },
+      max_output_tokens: 16384,
+      usage: { output_tokens: 16384, output_tokens_details: { reasoning_tokens: 16000 } },
+    },
+  })}`]);
+
+  await assert.rejects(generateAiDigest(config, []), error => {
+    assert.match(error.message, /resp_limit/);
+    assert.match(error.message, /max_output_tokens/);
+    assert.match(error.message, /16384/);
+    assert.match(error.message, /"reasoning_tokens":16000/);
+    return true;
+  });
 });
 
 for (const status of [502, 503, 504]) {
   test(`HTTP ${status} 后等待并重试流式请求`, async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    const fetch = mockStream(t, [
-      'data: {"choices":[{"delta":{"content":"恢复成功"},"finish_reason":"stop"}]}',
-      'data: [DONE]',
-    ]);
+    const fetch = mockStream(t, [completedEvent('恢复成功')]);
     let cancelled = false;
     fetch.mock.mockImplementationOnce(async () => new Response(new ReadableStream({
       cancel() { cancelled = true; },

@@ -197,7 +197,7 @@ export async function generateAiDigest(CONFIG, articles) {
 
   let response;
   for (let attempt = 0; attempt < 3; attempt++) {
-    response = await fetch(`${CONFIG.llmBaseUrl}/chat/completions`, {
+    response = await fetch(`${CONFIG.llmBaseUrl}/responses`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -206,12 +206,11 @@ export async function generateAiDigest(CONFIG, articles) {
       },
       body: JSON.stringify({
         model: CONFIG.llmModel,
-        temperature: 0.3,
+        instructions: systemPrompt,
+        input: `以下是过去 ${CONFIG.lookbackHours} 小时内的 ${articles.length} 篇文章列表，请开始分析：\n\n${formattedList}`,
+        max_output_tokens: 16384,
         stream: true,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: `以下是过去 ${CONFIG.lookbackHours} 小时内的 ${articles.length} 篇文章列表，请开始分析：\n\n${formattedList}` },
-        ],
+        store: false,
       }),
       signal: AbortSignal.timeout(120_000),
     });
@@ -232,8 +231,7 @@ export async function generateAiDigest(CONFIG, articles) {
   }
 
   let buffer = '';
-  let content = '';
-  let finishReason;
+  let completedResponse;
   events: for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
     // SSE 以空行分隔事件。保留未结束的事件，等待下一块数据。
     const frames = (buffer + chunk).split(/(?:\r\n|\n|\r(?!\n))(?:\r\n|\n|\r)/);
@@ -247,23 +245,48 @@ export async function generateAiDigest(CONFIG, articles) {
       if (data === '[DONE]') break events;
 
       const result = JSON.parse(data);
-      if (result.error) throw new Error('LLM API 流式响应出错');
-      const choice = result.choices?.[0];
-      const delta = choice?.delta;
-      if (delta?.refusal) throw new Error('LLM 拒绝生成摘要，未发送邮件或标记已读');
-      if (delta?.content != null) {
-        if (typeof delta.content !== 'string') throw new Error('LLM 返回的摘要为空或格式无效');
-        content += delta.content;
+      if (result.type === 'error' || result.error) {
+        throw new Error(`LLM API 流式响应出错 (${result.code || result.error?.code || 'unknown'})`);
       }
-      finishReason ??= choice?.finish_reason;
+      if (['response.refusal.delta', 'response.refusal.done'].includes(result.type)) {
+        throw new Error('LLM 拒绝生成摘要，未发送邮件或标记已读');
+      }
+      if (['response.incomplete', 'response.failed', 'response.completed'].includes(result.type)) {
+        const finalResponse = result.response;
+        if (result.type !== 'response.completed' || finalResponse?.status !== 'completed' || finalResponse.error) {
+          throw new Error(`LLM 未正常完成摘要，未发送邮件或标记已读 ${JSON.stringify({
+            id: finalResponse?.id,
+            status: finalResponse?.status,
+            reason: finalResponse?.incomplete_details?.reason,
+            error: finalResponse?.error?.code,
+            max_output_tokens: finalResponse?.max_output_tokens,
+            usage: finalResponse?.usage,
+          })}`);
+        }
+        completedResponse = finalResponse;
+        break events;
+      }
     }
   }
 
-  if (['length', 'content_filter'].includes(finishReason)) {
-    throw new Error('LLM 摘要被截断或过滤，请减少 MAX_ARTICLES 或检查模型配置');
-  }
-  if (finishReason !== 'stop') {
+  if (!completedResponse) {
     throw new Error('LLM 未正常完成摘要，未发送邮件或标记已读');
+  }
+  if (!Array.isArray(completedResponse.output)) throw new Error('LLM 返回的摘要为空或格式无效');
+  // completed 事件包含完整正文，统一从最终结果提取，避免重复拼接增量文本。
+  let content = '';
+  for (const item of completedResponse.output) {
+    if (item.type !== 'message') continue;
+    if (item.status !== 'completed' || !Array.isArray(item.content)) {
+      throw new Error('LLM 未正常完成摘要，未发送邮件或标记已读');
+    }
+    for (const part of item.content) {
+      if (part.type === 'refusal') throw new Error('LLM 拒绝生成摘要，未发送邮件或标记已读');
+      if (part.type === 'output_text') {
+        if (typeof part.text !== 'string') throw new Error('LLM 返回的摘要为空或格式无效');
+        content += part.text;
+      }
+    }
   }
   // 部分兼容模型会给整篇 Markdown 加代码围栏，只移除最外层包装。
   const digest = content.trim().replace(/^```(?:markdown|md)?[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?```$/i, '$1').trim();

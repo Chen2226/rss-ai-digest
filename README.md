@@ -1,12 +1,12 @@
 # FreshRSS AI 邮件简报
 
-读取 FreshRSS 最近的未读文章，通过 OpenAI 兼容接口流式接收中文精选摘要。生成完成后，将 Markdown 在内存中转换为 HTML 邮件正文，再用 SMTP 发送。邮件包含原文链接，并附带纯文本备用正文。支持本地运行和 GitHub Actions 每日定时运行。
+读取 FreshRSS 最近的未读文章，通过 OpenAI Responses 兼容接口流式接收中文精选摘要。生成完成后，将 Markdown 在内存中转换为 HTML 邮件正文，再用 SMTP 发送。邮件包含原文链接，并附带纯文本备用正文。支持本地运行和 GitHub Actions 每日定时运行。
 
 ## 使用前准备
 
 - Node.js 24 或更高版本。
 - FreshRSS 已开启「允许 API 访问」，并在「个人资料」设置 API 密码。`FRESHRSS_API_PASS` 填这个密码，不是网页登录密码。详见 [FreshRSS API 配置](https://freshrss.github.io/FreshRSS/en/users/06_Mobile_access.html)。
-- 可用的 OpenAI 兼容模型接口，以及支持 SMTP 的邮箱账号。SMTP 密码可能需要使用邮箱服务商的授权码或应用专用密码。
+- 支持 `/responses` 流式调用的 OpenAI 兼容模型接口，以及支持 SMTP 的邮箱账号。SMTP 密码可能需要使用邮箱服务商的授权码或应用专用密码。
 - GitHub 托管 runner 必须能连接 FreshRSS、模型接口和 SMTP 服务；仅本机或内网可访问的地址不能直接用于该 workflow。
 
 ## 在 GitHub Actions 运行
@@ -30,7 +30,7 @@
 
 | Secret | 默认值 | 说明 |
 | --- | --- | --- |
-| `LLM_BASE_URL` | `https://api.openai.com/v1` | 接口基础地址，不包含 `/chat/completions` |
+| `LLM_BASE_URL` | `https://api.openai.com/v1` | 接口基础地址，例如 `https://api.example.com/v1`，脚本追加 `/responses` |
 | `LLM_MODEL` | `gpt-4o-mini` | 服务商支持的模型名 |
 | `SMTP_PORT` | `465` | SMTP 端口 |
 | `SMTP_SECURE` | 根据端口选择 | `465` 默认 `true`；其他端口默认 `false`，并强制 STARTTLS |
@@ -69,6 +69,8 @@ npm start
 
 ## 发送与重试
 
+- Responses 请求使用 `stream=true`、`store=false` 和 `max_output_tokens=16384`。输出额度包含推理 token 和正文，具体支持范围取决于服务商和模型。
+- 收到 `response.completed` 且摘要有效后发送邮件。`response.incomplete`、`response.failed` 会报告响应 ID、未完成原因、输出额度和用量（服务商有返回时）。
 - 模型接口返回 HTTP 502、503 或 504 时，分别等待 2 秒和 4 秒后重试，最多请求 3 次。
 - 没有符合时间范围的未读文章时，正常退出，不调用模型、不发邮件。
 - 只处理时间窗口内、详情获取时仍未读的文章；未来日期文章会被排除。
