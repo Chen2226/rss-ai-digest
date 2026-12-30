@@ -141,7 +141,7 @@ for (const status of [502, 503, 504]) {
   });
 }
 
-test('连续 HTTP 504 最多请求三次并按 2 秒和 4 秒退避', async t => {
+test('连续 HTTP 504 重试三次并按 2 秒、4 秒和 8 秒退避', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const fetch = t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 504 }));
   const rejected = assert.rejects(generateAiDigest(config, []), /HTTP 504/);
@@ -154,9 +154,34 @@ test('连续 HTTP 504 最多请求三次并按 2 秒和 4 秒退避', async t =>
   await setImmediate();
   assert.equal(fetch.mock.callCount(), 2);
   t.mock.timers.tick(1);
+  await setImmediate();
+  assert.equal(fetch.mock.callCount(), 3);
+  t.mock.timers.tick(7999);
+  await setImmediate();
+  assert.equal(fetch.mock.callCount(), 3);
+  t.mock.timers.tick(1);
 
   await rejected;
+  assert.equal(fetch.mock.callCount(), 4);
+});
+
+test('网络请求失败后重试三次', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const fetch = t.mock.method(globalThis, 'fetch', async () => {
+    throw new Error('网络不可用');
+  });
+  const rejected = assert.rejects(generateAiDigest(config, []), /网络不可用/);
+  await setImmediate();
+  assert.equal(fetch.mock.callCount(), 1);
+  t.mock.timers.tick(2000);
+  await setImmediate();
+  assert.equal(fetch.mock.callCount(), 2);
+  t.mock.timers.tick(4000);
+  await setImmediate();
   assert.equal(fetch.mock.callCount(), 3);
+  t.mock.timers.tick(8000);
+  await rejected;
+  assert.equal(fetch.mock.callCount(), 4);
 });
 
 for (const status of [400, 401, 403]) {

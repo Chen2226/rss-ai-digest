@@ -196,29 +196,37 @@ export async function generateAiDigest(CONFIG, articles) {
 在报告最末尾，请附带一段 **📊 今日信息流洞察**（一句话总结今天科技/行业界的热点风向），并注明：“*今日共扫描 ${articles.length} 篇订阅文章，已为您精选高价值内容。*”`;
 
   let response;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    response = await fetch(`${CONFIG.llmBaseUrl}/responses`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Accept': 'text/event-stream',
-        'Authorization': `Bearer ${CONFIG.llmApiKey}`,
-      },
-      body: JSON.stringify({
-        model: CONFIG.llmModel,
-        instructions: systemPrompt,
-        input: `以下是过去 ${CONFIG.lookbackHours} 小时内的 ${articles.length} 篇文章列表，请开始分析：\n\n${formattedList}`,
-        max_output_tokens: 16384,
-        stream: true,
-        store: false,
-      }),
-      signal: AbortSignal.timeout(120_000),
-    });
-    if (![502, 503, 504].includes(response.status) || attempt === 2) break;
+  for (let attempt = 0; attempt <= 3; attempt++) {
+    try {
+      response = await fetch(`${CONFIG.llmBaseUrl}/responses`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept': 'text/event-stream',
+          'Authorization': `Bearer ${CONFIG.llmApiKey}`,
+        },
+        body: JSON.stringify({
+          model: CONFIG.llmModel,
+          instructions: systemPrompt,
+          input: `以下是过去 ${CONFIG.lookbackHours} 小时内的 ${articles.length} 篇文章列表，请开始分析：\n\n${formattedList}`,
+          max_output_tokens: 16384,
+          stream: true,
+          store: false,
+        }),
+        signal: AbortSignal.timeout(120_000),
+      });
+    } catch (error) {
+      if (attempt === 3) throw error;
+      const waitMs = 2000 * 2 ** attempt;
+      console.warn(`LLM API 请求失败，${waitMs / 1000} 秒后重试 (${attempt + 1}/3)：${error.message}`);
+      await timers.setTimeout(waitMs);
+      continue;
+    }
+    if (![502, 503, 504].includes(response.status) || attempt === 3) break;
 
     await response.body?.cancel();
     const waitMs = 2000 * 2 ** attempt;
-    console.warn(`LLM API 暂时不可用 (HTTP ${response.status})，${waitMs / 1000} 秒后重试 (${attempt + 1}/2)...`);
+    console.warn(`LLM API 暂时不可用 (HTTP ${response.status})，${waitMs / 1000} 秒后重试 (${attempt + 1}/3)...`);
     await timers.setTimeout(waitMs);
   }
 
